@@ -1,7 +1,16 @@
 # Helper Utilities: History Management, Log Management, and Data Export
 import os
+import sys
+import io
 import json
 import datetime
+
+# Force UTF-8 standard output encoding on Windows environments
+if sys.stdout and hasattr(sys.stdout, 'buffer'):
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+    except Exception:
+        pass
 
 HISTORY_FILE = os.path.join("data", "search_history.json")
 LOG_FILE = os.path.join("logs", "browser_assistant.log")
@@ -20,7 +29,10 @@ def write_system_log(message):
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(log_line)
     except Exception as e:
-        print(f"Failed to write log to file: {e}")
+        try:
+            print(f"Failed to write log to file: {e}")
+        except Exception:
+            pass
 
 def load_search_history():
     """Loads search history list from data/search_history.json."""

@@ -1,7 +1,16 @@
 # AI-Powered Browser Automation Assistant - Streamlit Dashboard
 import os
-import streamlit as st
+import sys
+import io
 import time
+import streamlit as st
+
+# Force UTF-8 standard output encoding on Windows environments
+if sys.stdout and hasattr(sys.stdout, 'buffer'):
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+    except Exception:
+        pass
 
 # Ensure folders exist
 from utils.helpers import ensure_folders_exist

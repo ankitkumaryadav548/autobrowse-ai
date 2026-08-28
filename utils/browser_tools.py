@@ -1,15 +1,84 @@
 # Browser Automation Utilities using Playwright Chromium
 import os
+import sys
+import io
 import time
+import base64
+import re
 import urllib.parse
 from playwright.sync_api import sync_playwright
 
+# Force UTF-8 standard output encoding on Windows environments to prevent charmap errors
+if sys.stdout and hasattr(sys.stdout, 'buffer'):
+    try:
+        sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+SEARCH_ENGINES = ["google.com", "bing.com", "yahoo.com", "yandex.com", "duckduckgo.com", "baidu.com", "msn.com"]
+
+def clean_search_query(query):
+    """Strips leading command words like 'search for', 'search', 'find', 'look up' from user query."""
+    cleaned = re.sub(r'^(search for|search|find|look up|get|fetch)\s+', '', query.strip(), flags=re.IGNORECASE)
+    return cleaned if cleaned else query
+
+def unwrap_url(link):
+    """Decodes Google/Bing tracking and redirect wrappers to get the actual target URL."""
+    if not link:
+        return ""
+    if "bing.com/ck/a" in link and "&u=" in link:
+        try:
+            u_param = link.split("&u=")[1].split("&")[0]
+            if u_param.startswith("a1"):
+                u_param = u_param[2:]
+            missing_padding = len(u_param) % 4
+            if missing_padding:
+                u_param += '=' * (4 - missing_padding)
+            decoded_bytes = base64.b64decode(u_param)
+            decoded_url = decoded_bytes.decode('utf-8', errors='ignore')
+            if decoded_url.startswith("http"):
+                return decoded_url
+        except Exception:
+            pass
+    elif "google.com/url?" in link or "google.co.in/url?" in link:
+        try:
+            parsed = urllib.parse.urlparse(link)
+            qs = urllib.parse.parse_qs(parsed.query)
+            if "q" in qs:
+                return qs["q"][0]
+            if "url" in qs:
+                return qs["url"][0]
+        except Exception:
+            pass
+    return link
+
+def is_search_engine_url(url):
+    """Returns True if the URL points to a search engine home/portal rather than a content source."""
+    if not url:
+        return True
+    domain = urllib.parse.urlparse(url).netloc.lower()
+    return any(se in domain for se in SEARCH_ENGINES)
+
 def log_message(callback, message):
-    """Helper to send log messages to terminal and an optional Streamlit callback."""
+    """Helper to send log messages to terminal and an optional Streamlit callback safely."""
     formatted = f"[Browser] {message}"
-    print(formatted)
+    try:
+        print(formatted)
+    except UnicodeEncodeError:
+        try:
+            clean_msg = formatted.encode("ascii", errors="replace").decode("ascii")
+            print(clean_msg)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
     if callback:
-        callback(formatted)
+        try:
+            callback(formatted)
+        except Exception:
+            pass
+
 
 def duckduckgo_search_fallback(page, query, log_callback=None):
     """
@@ -17,10 +86,11 @@ def duckduckgo_search_fallback(page, query, log_callback=None):
     Uses html.duckduckgo.com which serves static lightweight HTML.
     """
     results = []
-    log_message(log_callback, "Navigating to DuckDuckGo HTML fallback portal...")
+    clean_q = clean_search_query(query)
+    log_message(log_callback, f"Navigating to DuckDuckGo HTML fallback portal for '{clean_q}'...")
     
     try:
-        ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+        ddg_url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(clean_q)}"
         page.goto(ddg_url, wait_until="domcontentloaded", timeout=10000)
         
         try:
@@ -56,7 +126,8 @@ def duckduckgo_search_fallback(page, query, log_callback=None):
                 else:
                     link = raw_link
                     
-                if not link.startswith("http") or "google.com" in link or "duckduckgo.com" in link:
+                link = unwrap_url(link)
+                if not link.startswith("http") or is_search_engine_url(link):
                     continue
                     
                 snippet_node = node.locator(".result__snippet")
@@ -87,15 +158,18 @@ def bing_search_fallback(page, query, log_callback=None):
     globally and rarely has DNS blocking issues or bot-blocking CAPTCHAs.
     """
     results = []
-    log_message(log_callback, "Navigating to Bing fallback search engine...")
+    clean_q = clean_search_query(query)
+    log_message(log_callback, f"Navigating to Bing fallback search engine for '{clean_q}'...")
     
     try:
-        bing_url = f"https://www.bing.com/search?q={urllib.parse.quote(query)}"
-        page.goto(bing_url, wait_until="domcontentloaded", timeout=10000)
-        
+        bing_url = f"https://www.bing.com/search?q={urllib.parse.quote(clean_q)}"
         try:
-            # Wait dynamically up to 4.5 seconds for Bing search cards or headings to appear
-            page.wait_for_selector("li.b_algo, h2, h3", timeout=4500)
+            page.goto(bing_url, wait_until="domcontentloaded", timeout=8000)
+        except Exception:
+            pass
+            
+        try:
+            page.wait_for_selector("li.b_algo, h2, h3", timeout=3000)
         except Exception:
             pass
             
@@ -114,13 +188,15 @@ def bing_search_fallback(page, query, log_callback=None):
                     if a_locator.count() == 0:
                         continue
                         
-                    title = a_locator.first.inner_text().strip()
-                    link = a_locator.first.get_attribute("href")
+                    title = header_locator.first.inner_text().strip()
+                    if not title and a_locator.count() > 0:
+                        title = a_locator.first.inner_text().strip()
+                    raw_link = a_locator.first.get_attribute("href")
+                    link = unwrap_url(raw_link)
                     
-                    if not link or not link.startswith("http") or "microsoft.com" in link or "bing.com" in link:
+                    if not link or not link.startswith("http") or is_search_engine_url(link):
                         continue
                         
-                    # Locate snippet text
                     snippet = ""
                     snippet_selectors = ["div.b_caption p", "p.b_lineclamp3", "p.b_lineclamp4", "div.b_snippet"]
                     for sel in snippet_selectors:
@@ -153,9 +229,10 @@ def bing_search_fallback(page, query, log_callback=None):
                         continue
                         
                     title = a_locator.first.inner_text().strip()
-                    link = a_locator.first.get_attribute("href")
+                    raw_link = a_locator.first.get_attribute("href")
+                    link = unwrap_url(raw_link)
                     
-                    if not link or not link.startswith("http") or "microsoft.com" in link or "bing.com" in link:
+                    if not link or not link.startswith("http") or is_search_engine_url(link):
                         continue
                         
                     results.append({
@@ -178,16 +255,9 @@ def google_search(query, headless=True, log_callback=None):
     Automates Chromium using Playwright to search Google for the given query.
     Extracts top 5 search results containing titles, links, and snippets.
     Automatically catches bot-detection redirections and falls back to Bing, then DuckDuckGo.
-    
-    Args:
-        query (str): The search query.
-        headless (bool): Run browser in headless mode if True, else open visible window.
-        log_callback (function): Streamlit UI logging callback function.
-        
-    Returns:
-        list: A list of dicts with keys 'title', 'link', 'snippet'.
     """
     results = []
+    clean_q = clean_search_query(query)
     playwright_context = None
     browser = None
     
@@ -199,7 +269,6 @@ def google_search(query, headless=True, log_callback=None):
         log_message(log_callback, "Launching Chromium browser in Stealth Mode...")
         browser = playwright_context.chromium.launch(
             headless=headless,
-            # Stealth arguments to bypass standard headless automated bot detection checks
             args=[
                 "--disable-gpu", 
                 "--no-sandbox",
@@ -215,44 +284,19 @@ def google_search(query, headless=True, log_callback=None):
             timezone_id="America/New_York"
         )
         
-        # Inject context script to delete the navigator.webdriver property on runtime page load
         context.add_init_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
         
         page = context.new_page()
-        # Set default timeout to 12 seconds
         page.set_default_timeout(12000)
         
-        log_message(log_callback, "Navigating to Google...")
+        direct_url = f"https://www.google.com/search?q={urllib.parse.quote(clean_q)}"
+        log_message(log_callback, f"Navigating directly to Google Search for '{clean_q}'...")
         try:
-            page.goto("https://www.google.com", wait_until="domcontentloaded")
-            
-            # Catch immediate sorry pages
-            if "google.com/sorry" in page.url:
-                log_message(log_callback, "⚠️ Google bot protection active on homepage! Switching to Bing fallback...")
-                results = bing_search_fallback(page, query, log_callback)
-                if len(results) == 0:
-                    results = duckduckgo_search_fallback(page, query, log_callback)
-                return results
-                
-            # Handle standard Google Cookie Consent popups if they appear
-            consent_selectors = [
-                "button:has-text('Accept all')", 
-                "button:has-text('I agree')",
-                "button:has-text('Tout accepter')",
-                "#L2AGLb"
-            ]
-            for selector in consent_selectors:
-                if page.locator(selector).is_visible():
-                    log_message(log_callback, "Clicking Google Cookie Consent...")
-                    page.locator(selector).click()
-                    page.wait_for_timeout(1000)
-                    break
-        except Exception as e:
-            log_message(log_callback, f"Google homepage timed out: {e}. Attempting direct query fallback.")
-            direct_url = f"https://www.google.com/search?q={urllib.parse.quote(query)}"
-            page.goto(direct_url, wait_until="domcontentloaded")
-            
-        # Check again if redirected to sorry page
+            page.goto(direct_url, wait_until="domcontentloaded", timeout=9000)
+            page.wait_for_timeout(1500)
+        except Exception as goto_err:
+            log_message(log_callback, f"Google direct navigation notice: {goto_err}")
+        
         if "google.com/sorry" in page.url:
             log_message(log_callback, "⚠️ Google CAPTCHA bot-detection page triggered! Swapping to Bing fallback...")
             results = bing_search_fallback(page, query, log_callback)
@@ -260,44 +304,8 @@ def google_search(query, headless=True, log_callback=None):
                 results = duckduckgo_search_fallback(page, query, log_callback)
             return results
             
-        # Enter search box if visible
-        search_input_selector = "textarea[name='q'], input[name='q']"
-        
-        if page.locator(search_input_selector).is_visible():
-            log_message(log_callback, f"Typing search query: '{query}'...")
-            search_input = page.locator(search_input_selector)
-            search_input.fill("")
-            search_input.type(query, delay=100)
-            search_input.press("Enter")
-            log_message(log_callback, "Form submitted, waiting for results to load...")
-            
-            try:
-                page.wait_for_selector("#search", timeout=8000)
-            except Exception:
-                if "google.com/sorry" in page.url:
-                    log_message(log_callback, "⚠️ Google CAPTCHA triggered post-submit! Pivoting to Bing fallback...")
-                    results = bing_search_fallback(page, query, log_callback)
-                    if len(results) == 0:
-                        results = duckduckgo_search_fallback(page, query, log_callback)
-                    return results
-                else:
-                    raise TimeoutError("Search results failed to load.")
-        else:
-            log_message(log_callback, "Direct search URL loaded. Parsing search results.")
-            
-        page.wait_for_timeout(1000)
-        
-        # Check page URL again
-        if "google.com/sorry" in page.url:
-            log_message(log_callback, "⚠️ Google CAPTCHA sorry page detected! Falling back to Bing...")
-            results = bing_search_fallback(page, query, log_callback)
-            if len(results) == 0:
-                results = duckduckgo_search_fallback(page, query, log_callback)
-            return results
-            
-        # Extract Google results
         log_message(log_callback, "Extracting Google search results...")
-        g_blocks = page.locator("div.g").all()
+        g_blocks = page.locator("div.g, div.tF2Cxc, div.MjjYud").all()
         
         if len(g_blocks) > 0:
             for block in g_blocks:
@@ -305,33 +313,39 @@ def google_search(query, headless=True, log_callback=None):
                     break
                 try:
                     h3_locator = block.locator("h3")
-                    if not h3_locator.is_visible():
+                    if h3_locator.count() == 0:
                         continue
                         
-                    title = h3_locator.inner_text()
+                    title = h3_locator.first.inner_text().strip()
+                    if not title:
+                        continue
                     
-                    link_locator = block.locator("a")
+                    link_locator = block.locator("a[href^='http']")
                     if link_locator.count() == 0:
                         continue
-                    link = link_locator.first.get_attribute("href")
+                    raw_link = link_locator.first.get_attribute("href")
+                    link = unwrap_url(raw_link)
                     
-                    if not link or not link.startswith("http"):
+                    if not link or not link.startswith("http") or is_search_engine_url(link):
                         continue
                         
                     snippet = ""
                     snippet_selectors = ["div.VwiC3b", "div.MUFPAc", "span.aCOp4e", "div.yDqZse"]
                     for sel in snippet_selectors:
                         sel_locator = block.locator(sel)
-                        if sel_locator.is_visible():
-                            snippet = sel_locator.first.inner_text()
+                        if sel_locator.count() > 0 and sel_locator.first.is_visible():
+                            snippet = sel_locator.first.inner_text().strip()
                             break
                             
                     if not snippet:
-                        all_text = block.inner_text()
-                        lines = [line.strip() for line in all_text.split("\n") if line.strip()]
-                        if len(lines) > 1:
-                            snippet = " ".join(lines[1:])
-                        else:
+                        try:
+                            all_text = block.inner_text()
+                            lines = [line.strip() for line in all_text.split("\n") if line.strip()]
+                            if len(lines) > 1:
+                                snippet = " ".join(lines[1:])
+                            else:
+                                snippet = "No preview snippet available."
+                        except Exception:
                             snippet = "No preview snippet available."
                             
                     results.append({
@@ -349,16 +363,17 @@ def google_search(query, headless=True, log_callback=None):
                 if len(results) >= 5:
                     break
                 try:
-                    title = h3.inner_text()
+                    title = h3.first.inner_text().strip()
                     parent = h3.locator("xpath=..")
-                    link = ""
+                    raw_link = ""
                     for _ in range(3):
                         if parent.evaluate("el => el.tagName") == "A":
-                            link = parent.get_attribute("href")
+                            raw_link = parent.get_attribute("href")
                             break
                         parent = parent.locator("xpath=..")
                         
-                    if not link or not link.startswith("http") or "google.com" in link:
+                    link = unwrap_url(raw_link)
+                    if not link or not link.startswith("http") or is_search_engine_url(link):
                         continue
                         
                     results.append({
@@ -369,9 +384,8 @@ def google_search(query, headless=True, log_callback=None):
                 except Exception:
                     continue
                     
-        # If still 0, swap to Bing fallback
         if len(results) == 0:
-            log_message(log_callback, "⚠️ Google returned zero results. Activating Bing fallback...")
+            log_message(log_callback, "⚠️ Google returned zero valid non-search-engine results. Activating Bing fallback...")
             results = bing_search_fallback(page, query, log_callback)
             if len(results) == 0:
                 results = duckduckgo_search_fallback(page, query, log_callback)
