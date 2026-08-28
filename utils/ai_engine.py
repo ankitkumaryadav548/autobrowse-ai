@@ -4,6 +4,8 @@ import ollama
 def check_ollama_status():
     """
     Checks if the local Ollama server is running.
+
+    
     
     Returns:
         bool: True if Ollama is accessible, False otherwise.
